@@ -65,6 +65,9 @@ pub fn to_chat(req: Value, count_only: bool) -> Result<Converted, String> {
     for turn in merge_turns(turns)? {
         match turn.role {
             "user" => convert_user(&turn.blocks, turn.at, &mut messages)?,
+            // Non-spec, accepted for clients that put `system` in the array
+            // (the chat surface we forward to permits a system role).
+            "system" => convert_system(&turn.blocks, turn.at, &mut messages)?,
             _ => convert_assistant(&turn.blocks, turn.at, &mut messages)?,
         }
     }
@@ -258,10 +261,10 @@ fn merge_turns(turns: &[Value]) -> Result<Vec<Turn<'_>>, String> {
     let mut out: Vec<Turn> = Vec::new();
     for (i, turn) in turns.iter().enumerate() {
         let role = match turn.get("role").and_then(Value::as_str) {
-            Some(r @ ("user" | "assistant")) => r,
+            Some(r @ ("user" | "assistant" | "system")) => r,
             Some(other) => {
                 return Err(format!(
-                    "messages.{i}.role: expected user or assistant, got `{other}`"
+                    "messages.{i}.role: expected user, assistant or system, got `{other}`"
                 ))
             }
             None => return Err(format!("messages.{i}.role: field required")),
@@ -291,6 +294,27 @@ fn merge_turns(turns: &[Value]) -> Result<Vec<Turn<'_>>, String> {
         }
     }
     Ok(out)
+}
+
+fn convert_system(blocks: &[Value], i: usize, messages: &mut Vec<Value>) -> Result<(), String> {
+    let mut parts: Vec<String> = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    parts.push(t.to_owned());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "messages.{i}.content: system turns accept only text, got `{}`",
+                    other.unwrap_or("<missing>")
+                ))
+            }
+        }
+    }
+    messages.push(json!({"role": "system", "content": parts.join("\n")}));
+    Ok(())
 }
 
 fn convert_user(blocks: &[Value], i: usize, messages: &mut Vec<Value>) -> Result<(), String> {
@@ -867,6 +891,19 @@ mod tests {
     }
 
     #[test]
+    fn system_role_in_messages_is_accepted() {
+        let c = chat(req(json!([
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "b"},
+        ])));
+        let msgs = c["messages"].as_array().unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| m["role"] == "system" && m["content"] == "be brief"));
+    }
+
+    #[test]
     fn final_assistant_turn_is_a_prefill() {
         let c = chat(req(json!([
             {"role": "user", "content": "q"},
@@ -970,10 +1007,6 @@ mod tests {
     #[test]
     fn rejects_inputs_outside_the_spec() {
         for (messages, needle) in [
-            (
-                json!([{"role": "system", "content": "s"}]),
-                "expected user or assistant",
-            ),
             (
                 json!([{"role": "user", "content": []}]),
                 "must not be empty",
