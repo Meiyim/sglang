@@ -269,6 +269,22 @@ class TestDeepSeekV4Detector(CustomTestCase):
         self.assertTrue(result.normal_text.startswith("<｜DSML｜tool_calls>"))
         self.assertNotIn("｜DSML｜", result.reasoning_text)
 
+    def test_tool_block_midline_ends_reasoning(self):
+        # Trailing-system framing: the prompt did not open <think>, so the model
+        # emits reasoning then the DSML block with NO newline before it and NO
+        # closing </think>. The block must still end reasoning (a line-start-only
+        # match would miss it and leak DSML into reasoning_content).
+        detector = DeepSeekV4Detector(force_reasoning=True)
+        raw = (
+            "Let me run it.<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"Bash\">\n"
+            '<｜DSML｜parameter name="command" string="true">ls</｜DSML｜parameter>\n'
+            "</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
+        )
+        result = detector.detect_and_parse(raw)
+        self.assertEqual(result.reasoning_text, "Let me run it.")
+        self.assertTrue(result.normal_text.startswith("<｜DSML｜tool_calls>"))
+        self.assertNotIn("｜DSML｜", result.reasoning_text)
+
 
 class TestInklingDetector(CustomTestCase):
     def test_streaming_routes_blocks_across_all_string_boundaries(self):

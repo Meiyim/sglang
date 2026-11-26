@@ -1598,11 +1598,14 @@ class DeepSeekV4Detector(BaseReasoningFormatDetector):
             think_excluded_tokens=[DSV4_EOS_TOKEN, DSV4_DSML_TOKEN],
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
-            # A tool-call block the model emits without closing </think> ends
-            # reasoning; keep it in content for the tool parser. Line-start only,
-            # so a mention of the tag inside reasoning prose does not split.
+            # A DSML tool-call block ends reasoning even without a closing
+            # </think>; keep it in content for the tool parser. Matched anywhere,
+            # not only at line start: when the prompt did not open <think> (e.g. a
+            # trailing system turn), the model may emit the block mid-line with no
+            # preceding newline, and a line-start-only match would miss it and leak
+            # the DSML into reasoning_content. The tag's special tokens don't occur
+            # in natural prose, so matching anywhere does not cause false splits.
             tool_start_token=DSV4_TOOL_CALLS_START_TOKEN,
-            tool_start_at_line_start=True,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
             thinks_internally=True,
