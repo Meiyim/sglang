@@ -1578,6 +1578,9 @@ DSV4_EOS_TOKEN = "<｜end▁of▁sentence｜>"
 DSV4_THINK_START_TOKEN = "<think>"
 DSV4_THINK_END_TOKEN = "</think>"
 DSV4_DSML_TOKEN = "｜DSML｜"
+# Opening tag of a DSML tool-call block; matches the deepseekv4 function-call
+# parser's bot_token (f"<{dsml}tool_calls>").
+DSV4_TOOL_CALLS_START_TOKEN = f"<{DSV4_DSML_TOKEN}tool_calls>"
 
 
 class DeepSeekV4Detector(BaseReasoningFormatDetector):
@@ -1595,10 +1598,17 @@ class DeepSeekV4Detector(BaseReasoningFormatDetector):
             think_excluded_tokens=[DSV4_EOS_TOKEN, DSV4_DSML_TOKEN],
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
+            # A tool-call block the model emits without closing </think> ends
+            # reasoning; keep it in content for the tool parser. Line-start only,
+            # so a mention of the tag inside reasoning prose does not split.
+            tool_start_token=DSV4_TOOL_CALLS_START_TOKEN,
+            tool_start_at_line_start=True,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
             thinks_internally=True,
-            reasoning_default="explicit_thinking",
+            # The DSV4 chat template defaults thinking ON and disables it only on
+            # enable_thinking=False, so the parser must force reasoning to match.
+            reasoning_default="enable_thinking",
             force_nonempty_content=force_nonempty_content,
         )
 

@@ -5896,6 +5896,27 @@ class ServingChatTestCase(CustomTestCase):
                 req.chat_template_kwargs = kwargs
                 self.assertEqual(self.chat._get_reasoning_from_request(req), expected)
 
+    def test_fallback_deepseek_v4_default_on(self):
+        """DSV4's vendored chat template defaults thinking ON and disables it
+        only on enable_thinking=False. Regression: the detector shipped with
+        explicit_thinking (strict opt-in), so default requests left
+        reasoning_content null and a stray </think> leaked into content while
+        the model was in fact thinking."""
+        self._setup_fallback("deepseek-v4")
+        req = ChatCompletionRequest(
+            model="x", messages=[{"role": "user", "content": "hi"}]
+        )
+        cases = [
+            (None, True),  # no kwargs -> thinking (template default)
+            ({}, True),  # empty kwargs -> thinking
+            ({"enable_thinking": True}, True),  # explicit on
+            ({"enable_thinking": False}, False),  # explicit off
+        ]
+        for kwargs, expected in cases:
+            with self.subTest(kwargs=kwargs):
+                req.chat_template_kwargs = kwargs
+                self.assertEqual(self.chat._get_reasoning_from_request(req), expected)
+
     def test_fallback_no_detector_returns_false(self):
         self.chat.reasoning_parser = "qwen3"
         self.chat._reasoning_detector = None

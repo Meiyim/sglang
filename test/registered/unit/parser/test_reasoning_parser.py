@@ -240,10 +240,34 @@ class TestDeepSeekV4Detector(CustomTestCase):
             ["<｜end▁of▁sentence｜>", "｜DSML｜"],
         )
 
-    def test_thinking_stays_explicit_opt_in(self):
+    def test_thinking_defaults_on_via_enable_thinking(self):
         detector = ReasoningParser(model_type="deepseek-v4").detector
-        self.assertEqual(detector.reasoning_default, "explicit_thinking")
+        self.assertEqual(detector.reasoning_default, "enable_thinking")
         self.assertTrue(detector.thinks_internally)
+
+    def test_forced_reasoning_splits_without_opening_tag(self):
+        # The DSV4 jinja puts the opening <think> in the prompt, so output starts
+        # inside the think block: "<reasoning></think><answer>" with no <think>.
+        detector = DeepSeekV4Detector(force_reasoning=True)
+        result = detector.detect_and_parse("some reasoning</think>the answer")
+        self.assertEqual(result.reasoning_text, "some reasoning")
+        self.assertEqual(result.normal_text, "the answer")
+
+    def test_tool_block_without_close_tag_ends_reasoning(self):
+        # Think mode: the model emitted a DSML tool-call block with no closing
+        # </think>. The block must leave reasoning and land in content for the
+        # tool parser, not leak DSML markup into reasoning_content.
+        detector = DeepSeekV4Detector(force_reasoning=True)
+        raw = (
+            "Let me explore the code.\n\n"
+            '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="Bash">\n'
+            '<｜DSML｜parameter name="command" string="true">ls</｜DSML｜parameter>\n'
+            "</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
+        )
+        result = detector.detect_and_parse(raw)
+        self.assertEqual(result.reasoning_text, "Let me explore the code.\n\n")
+        self.assertTrue(result.normal_text.startswith("<｜DSML｜tool_calls>"))
+        self.assertNotIn("｜DSML｜", result.reasoning_text)
 
 
 class TestInklingDetector(CustomTestCase):

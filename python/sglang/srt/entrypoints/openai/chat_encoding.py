@@ -9,6 +9,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from sglang.srt.environ import envs
+
+# Specs that have a usable HF jinja fallback, so SGLANG_FORCE_HF_CHAT_TEMPLATE can
+# route them to apply_chat_template. inkling / kimi_k3 have no jinja and stay native.
+_HF_TEMPLATE_FORCEABLE_SPECS = ("dsv4", "dsv41")
+
 
 def is_deepseek_v41_arch(*, arch: str, model_type: str) -> bool:
     """Check model_type before matching the DeepseekV4 architecture substring;
@@ -27,7 +33,30 @@ def resolve_chat_encoding_spec(
 
     None means the default path (HF chat template); any non-None spec also owns
     reasoning-history rendering (:func:`spec_owns_reasoning_history`).
+
+    With SGLANG_FORCE_HF_CHAT_TEMPLATE set, DeepSeek-V4 / V4.1 resolve to None so a
+    supplied chat template drives rendering instead of the native recipe encoder.
     """
+    spec = _native_chat_encoding_spec(
+        hf_config=hf_config, tokenizer=tokenizer, tool_call_parser=tool_call_parser
+    )
+    if spec in _HF_TEMPLATE_FORCEABLE_SPECS and envs.SGLANG_FORCE_HF_CHAT_TEMPLATE.get():
+        if tokenizer is None or tokenizer.chat_template is None:
+            raise ValueError(
+                "SGLANG_FORCE_HF_CHAT_TEMPLATE is set but the tokenizer has no "
+                "chat_template; pass --chat-template or a --tokenizer-path whose "
+                "tokenizer_config.json defines one."
+            )
+        return None
+    return spec
+
+
+def _native_chat_encoding_spec(
+    *,
+    hf_config: Any,
+    tokenizer: Any,
+    tool_call_parser: Optional[str] = None,
+) -> Optional[str]:
     if tool_call_parser == "deepseekv41":
         return "dsv41"
     if tool_call_parser == "deepseekv4":

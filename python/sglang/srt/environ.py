@@ -1946,6 +1946,10 @@ class Envs:
     # a deepseek-recipe tier name or an integer budget in [1, 100]; unset ->
     # deepseek-recipe's default.
     SGLANG_DSV41_REASONING_EFFORT = EnvStr(None)
+    # Force the default HF apply_chat_template path for DeepSeek-V4 / V4.1 instead
+    # of the native deepseek-recipe encoder, so a supplied --chat-template or a
+    # tokenizer-config chat_template is honored. Requires a template to be present.
+    SGLANG_FORCE_HF_CHAT_TEMPLATE = EnvBool(False)
     # Quantize the SWA fp8 KV cache from bf16-rounded values (matches
     # trainer-side QAT and the DSA-CP path) instead of fp32 registers.
     SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE = EnvBool(False)
