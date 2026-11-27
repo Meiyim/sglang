@@ -67,6 +67,21 @@ use crate::{
     tokenizer::TokenizerRegistry,
     wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module},
 };
+use axum::{
+    body::Body,
+    http::{header, HeaderValue},
+    middleware::Next,
+};
+use bytes::Bytes;
+
+use crate::protocol::{
+    anthropic::{self, stream::MessagesStream, EchoContext},
+    sse::transduce_body,
+};
+
+/// Non-streaming Messages replies are buffered up to this cap before conversion.
+const MAX_MESSAGES_REPLY_BYTES: usize = 64 << 20;
+
 #[derive(Clone)]
 pub struct AppState {
     pub router: Arc<dyn RouterTrait>,
@@ -190,6 +205,153 @@ async fn v1_chat_completions(
         .router
         .route_chat(Some(&headers), &body, Some(&body.model))
         .await
+}
+
+async fn v1_messages(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let converted = match parse_messages(&body, false) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let resp = state
+        .router
+        .route_messages(
+            Some(&headers),
+            &converted.chat,
+            Some(converted.echo.model.as_str()),
+        )
+        .await;
+    adapt_messages(resp, Some((converted.echo, converted.stream))).await
+}
+
+async fn v1_messages_count_tokens(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let converted = match parse_messages(&body, true) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(messages) = converted.chat.get("messages").and_then(Value::as_array) else {
+        return messages_error(StatusCode::BAD_REQUEST, "messages: field required");
+    };
+    match tokenize::count_chat_tokens(
+        &state.context.tokenizer_registry,
+        converted.echo.model.as_str(),
+        messages,
+    ) {
+        Ok(n) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            serde_json::to_vec(&json!({ "input_tokens": n })).expect("serialize count"),
+        )
+            .into_response(),
+        Err(e) => messages_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+fn parse_messages(body: &Bytes, count_only: bool) -> Result<anthropic::Converted, Response> {
+    let req: Value = serde_json::from_slice(body).map_err(|e| {
+        messages_error(
+            StatusCode::BAD_REQUEST,
+            &format!("request body is not valid JSON: {e}"),
+        )
+    })?;
+    anthropic::to_chat(req, count_only).map_err(|e| messages_error(StatusCode::BAD_REQUEST, &e))
+}
+
+/// A ready Anthropic-envelope error response (used before any upstream call).
+fn messages_error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        anthropic::error_body(status.as_u16(), message),
+    )
+        .into_response()
+}
+
+fn rebuild_messages(mut parts: http::response::Parts, body: Vec<u8>) -> Response {
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Body::from(body))
+}
+
+/// The body limit rejects oversized requests before the handler runs; give that
+/// plain-text 413 the Anthropic envelope too.
+async fn messages_envelope_413(req: Request, next: Next) -> Response {
+    let resp = next.run(req).await;
+    let is_json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|ct| ct.as_bytes().starts_with(b"application/json"));
+    if resp.status() != StatusCode::PAYLOAD_TOO_LARGE || is_json {
+        return resp;
+    }
+    let (parts, _) = resp.into_parts();
+    rebuild_messages(parts, anthropic::error_body(413, "request body is too large"))
+}
+
+/// Convert an upstream chat response back into the Anthropic Messages shape.
+/// `echo` is `Some((echo, streaming))` on the forwarding path, `None` otherwise.
+async fn adapt_messages(resp: Response, echo: Option<(EchoContext, bool)>) -> Response {
+    let (mut parts, body) = resp.into_parts();
+    let is_sse = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/event-stream"));
+
+    if let Some((echo, true)) = &echo {
+        if parts.status.is_success() && is_sse {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            return Response::from_parts(
+                parts,
+                transduce_body(body, MessagesStream::new(echo.clone())),
+            );
+        }
+    }
+
+    let status = parts.status.as_u16();
+    let bytes = match axum::body::to_bytes(body, MAX_MESSAGES_REPLY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            warn!(error = %e, "messages: failed to read upstream reply");
+            parts.status = StatusCode::BAD_GATEWAY;
+            return rebuild_messages(
+                parts,
+                anthropic::error_body(502, "failed to read the upstream reply"),
+            );
+        }
+    };
+    if !parts.status.is_success() {
+        return rebuild_messages(parts, anthropic::wrap_error_body(&bytes, status));
+    }
+    let Some((echo, _)) = echo else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(chat) => {
+            let body = serde_json::to_vec(&anthropic::response::chat_to_message(&chat, &echo))
+                .expect("serialize message");
+            rebuild_messages(parts, body)
+        }
+        Err(e) => {
+            warn!(error = %e, "messages: upstream reply is not JSON");
+            parts.status = StatusCode::BAD_GATEWAY;
+            rebuild_messages(
+                parts,
+                anthropic::error_body(502, "upstream reply is not a valid chat completion"),
+            )
+        }
+    }
 }
 
 async fn v1_completions(
@@ -544,6 +706,15 @@ pub fn build_app(
     let protected_routes = Router::new()
         .route("/generate", post(generate))
         .route("/v1/chat/completions", post(v1_chat_completions))
+        .route(
+            "/v1/messages",
+            post(v1_messages).layer(axum::middleware::from_fn(messages_envelope_413)),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            post(v1_messages_count_tokens)
+                .layer(axum::middleware::from_fn(messages_envelope_413)),
+        )
         .route("/v1/completions", post(v1_completions))
         .route("/v1/rerank", post(v1_rerank))
         .route("/v1/responses", post(v1_responses))

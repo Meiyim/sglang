@@ -559,6 +559,41 @@ impl RouterTrait for RouterManager {
         }
     }
 
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        chat: &Value,
+        model_id: Option<&str>,
+    ) -> Response {
+        let body_model = chat.get("model").and_then(Value::as_str);
+        let effective_model_id = if self.enable_igw {
+            match self.resolve_model_id(model_id.or(body_model)) {
+                Ok(id) => Some(id),
+                Err(err_response) => return *err_response,
+            }
+        } else {
+            None
+        };
+
+        let router =
+            self.select_router_for_request(headers, effective_model_id.as_deref().or(model_id));
+
+        if let Some(router) = router {
+            router
+                .route_messages(headers, chat, effective_model_id.as_deref().or(model_id))
+                .await
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                format!(
+                    "Model '{}' not found or no router available",
+                    body_model.unwrap_or_default()
+                ),
+            )
+                .into_response()
+        }
+    }
+
     async fn route_completion(
         &self,
         headers: Option<&HeaderMap>,

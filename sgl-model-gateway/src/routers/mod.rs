@@ -98,6 +98,28 @@ pub trait RouterTrait: Send + Sync + Debug {
         model_id: Option<&str>,
     ) -> Response;
 
+    /// Route an Anthropic Messages request already converted to a chat body.
+    ///
+    /// `chat` is the converted `/v1/chat/completions` JSON. The default
+    /// deserializes it into a typed request and reuses [`RouterTrait::route_chat`];
+    /// routers that forward raw JSON (the local-engine HTTP router) override this
+    /// so engine-specific fields survive verbatim.
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        chat: &serde_json::Value,
+        model_id: Option<&str>,
+    ) -> Response {
+        match serde_json::from_value::<ChatCompletionRequest>(chat.clone()) {
+            Ok(body) => self.route_chat(headers, &body, model_id).await,
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                format!("invalid converted chat payload: {e}"),
+            )
+                .into_response(),
+        }
+    }
+
     /// Route a completion request
     async fn route_completion(
         &self,

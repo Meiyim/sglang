@@ -8,6 +8,6 @@
 mod handlers;
 
 pub use handlers::{
-    add_tokenizer, detokenize, get_tokenizer_info, get_tokenizer_status, list_tokenizers,
-    remove_tokenizer, tokenize,
+    add_tokenizer, count_chat_tokens, detokenize, get_tokenizer_info, get_tokenizer_status,
+    list_tokenizers, remove_tokenizer, tokenize,
 };

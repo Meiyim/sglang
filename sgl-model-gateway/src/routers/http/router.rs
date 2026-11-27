@@ -724,6 +724,55 @@ fn convert_reqwest_error(e: reqwest::Error) -> Response {
 
 use async_trait::async_trait;
 
+/// A pre-serialized chat body forwarded verbatim to the engine, so fields the
+/// typed `ChatCompletionRequest` does not model survive. Only the routing
+/// accessors are read off the JSON.
+#[derive(Clone, serde::Serialize)]
+#[serde(transparent)]
+struct ChatValue(serde_json::Value);
+
+impl GenerationRequest for ChatValue {
+    fn is_stream(&self) -> bool {
+        self.0
+            .get("stream")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn get_model(&self) -> Option<&str> {
+        self.0.get("model").and_then(serde_json::Value::as_str)
+    }
+
+    fn extract_text_for_routing(&self) -> String {
+        let Some(messages) = self.0.get("messages").and_then(serde_json::Value::as_array) else {
+            return String::new();
+        };
+        let mut buffer = String::new();
+        let mut push = |s: &str| {
+            if !s.is_empty() {
+                if !buffer.is_empty() {
+                    buffer.push(' ');
+                }
+                buffer.push_str(s);
+            }
+        };
+        for msg in messages {
+            match msg.get("content") {
+                Some(serde_json::Value::String(s)) => push(s),
+                Some(serde_json::Value::Array(parts)) => {
+                    for part in parts {
+                        if let Some(t) = part.get("text").and_then(serde_json::Value::as_str) {
+                            push(t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        buffer
+    }
+}
+
 #[async_trait]
 impl RouterTrait for Router {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -763,6 +812,17 @@ impl RouterTrait for Router {
         model_id: Option<&str>,
     ) -> Response {
         self.route_typed_request(headers, body, "/v1/chat/completions", model_id)
+            .await
+    }
+
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        chat: &serde_json::Value,
+        model_id: Option<&str>,
+    ) -> Response {
+        let req = ChatValue(chat.clone());
+        self.route_typed_request(headers, &req, "/v1/chat/completions", model_id)
             .await
     }
 

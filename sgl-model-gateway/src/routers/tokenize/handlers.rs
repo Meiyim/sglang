@@ -20,7 +20,10 @@ use crate::{
         DetokenizeResponse, ListTokenizersResponse, RemoveTokenizerResponse, TextResult,
         TokenizeRequest, TokenizeResponse, TokenizerInfo, TokensResult,
     },
-    tokenizer::{registry::TokenizerEntry, traits::Tokenizer, TokenizerRegistry},
+    tokenizer::{
+        chat_template::ChatTemplateParams, registry::TokenizerEntry, traits::Tokenizer,
+        TokenizerRegistry,
+    },
 };
 
 /// Helper to create error responses
@@ -72,10 +75,30 @@ fn get_tokenizer(registry: &TokenizerRegistry, model: &str) -> Result<Arc<dyn To
     }
 }
 
+/// Render chat messages with the model's template and count the prompt tokens.
+/// Backs `/v1/messages/count_tokens`; image tokens are not included.
+pub fn count_chat_tokens(
+    registry: &TokenizerRegistry,
+    model: &str,
+    messages: &[serde_json::Value],
+) -> Result<usize, String> {
+    let tokenizer = get_tokenizer(registry, model)?;
+    let params = ChatTemplateParams {
+        add_generation_prompt: true,
+        ..Default::default()
+    };
+    let rendered = tokenizer
+        .apply_chat_template(messages, params)
+        .map_err(|e| format!("could not render the request with the model's chat template: {e}"))?;
+    let encoding = tokenizer
+        .encode(&rendered, false)
+        .map_err(|e| format!("tokenization failed: {e}"))?;
+    Ok(encoding.token_ids().len())
+}
+
 // ============================================================================
 // Tokenize / Detokenize Handlers
 // ============================================================================
-
 /// Handle POST /v1/tokenize
 pub async fn tokenize(registry: &Arc<TokenizerRegistry>, request: TokenizeRequest) -> Response {
     debug!("Tokenize request for model: {}", request.model);
