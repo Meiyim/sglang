@@ -50,8 +50,15 @@ pub struct ChatFormatter {
     minimax_m31: bool,
     /// Worker defaults, merged before model-specific effort conversion.
     worker_defaults: ChatTemplateKwargs,
-    /// ErnieChatTokenizer (`encoding_ernie.py`) defaults to `sort_keys=True` for tools and tool-call args.
+    /// Sort tool definition keys recursively and match SGLang's `Tool.model_dump()` shape
+    /// (for `ErnieChatTokenizer` and templates that call `tojson(sort_keys=True)`).
     sort_tool_keys: bool,
+    /// `ErnieChatTokenizer` (`encoding_ernie.py`) also sorts `tool_calls[].function.arguments`
+    /// keys recursively; Jinja templates using `args.items()` preserve insertion order.
+    sort_tool_call_arg_keys: bool,
+    /// ERNIE 5.5 templates (`render_content` / `encoding_ernie.py`) concatenate text-only
+    /// content arrays with `""`, whereas `dynamo-renderer` flattens them with `"\n"`.
+    join_text_content_parts_empty: bool,
 }
 
 impl ChatFormatter {
@@ -134,8 +141,9 @@ impl ChatFormatter {
         chat_template_jinja: Option<&str>,
         model_type: Option<&str>,
     ) -> Result<Option<Self>> {
-        let sort_tool_keys = cfg["tokenizer_class"].as_str() == Some("ErnieChatTokenizer")
-            || model_type.is_some_and(|t| t.starts_with("ernie5_5"));
+        let tokenizer_class = cfg["tokenizer_class"].as_str().map(str::to_owned);
+        let is_ernie_chat_tokenizer = tokenizer_class.as_deref() == Some("ErnieChatTokenizer");
+        let is_ernie55_model = model_type.is_some_and(|t| t.starts_with("ernie5_5"));
         let config = cfg
             .as_object_mut()
             .context("tokenizer_config.json must be an object")?;
@@ -148,6 +156,20 @@ impl ChatFormatter {
         if let Some(template) = chat_template_jinja {
             cfg["chat_template"] = template.into();
         }
+        // `dynamo-renderer`'s `tojson` filter ignores `sort_keys=True`, so detect
+        // templates that rely on it (e.g. `cook_tokenizer_exact` with `TokenizersBackend`)
+        // in addition to `ErnieChatTokenizer` / `ernie5_5*`.
+        let template_sorts_tojson = template_uses_tojson_sort_keys(&cfg["chat_template"]);
+        let sort_tool_keys = is_ernie_chat_tokenizer || is_ernie55_model || template_sorts_tojson;
+        // Only `ErnieChatTokenizer` (`encoding_ernie.py`) sorts `tool_calls` argument keys;
+        // `TokenizersBackend` + Jinja `chat_template.jinja` iterates `args.items()` in order.
+        let sort_tool_call_arg_keys = is_ernie_chat_tokenizer
+            || (is_ernie55_model
+                && tokenizer_class.as_deref() != Some("TokenizersBackend")
+                && !template_sorts_tojson);
+        let join_text_content_parts_empty = is_ernie_chat_tokenizer
+            || is_ernie55_model
+            || template_contains(&cfg["chat_template"], "<|ernie:im_start|>");
         // HuggingFace supplies None when no retrieval documents are present.
         let mut defaults = HashMap::from([("documents".into(), JsonValue::Null)]);
         for key in SPECIAL_TOKEN_KEYS {
@@ -214,6 +236,8 @@ impl ChatFormatter {
             minimax_m31,
             worker_defaults: ChatTemplateKwargs::new(),
             sort_tool_keys,
+            sort_tool_call_arg_keys,
+            join_text_content_parts_empty,
         }))
     }
 
@@ -231,6 +255,8 @@ impl ChatFormatter {
             minimax_m31: false,
             worker_defaults: ChatTemplateKwargs::new(),
             sort_tool_keys: false,
+            sort_tool_call_arg_keys: false,
+            join_text_content_parts_empty: false,
         })
     }
 
@@ -278,6 +304,8 @@ impl ChatFormatter {
             minimax_m31: false,
             worker_defaults: ChatTemplateKwargs::new(),
             sort_tool_keys: false,
+            sort_tool_call_arg_keys: false,
+            join_text_content_parts_empty: false,
         })
     }
 
@@ -427,7 +455,12 @@ impl ChatFormatter {
                 }
             }
         }
-        if self.sort_tool_keys {
+        if self.join_text_content_parts_empty {
+            for msg in &mut messages {
+                flatten_text_content_parts_empty(msg);
+            }
+        }
+        if self.sort_tool_call_arg_keys {
             for msg in &mut messages {
                 sort_message_tool_call_args(msg);
             }
@@ -534,6 +567,161 @@ fn added_token_content(token: &JsonValue) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn chat_template_sources(chat_template: &JsonValue) -> Vec<&str> {
+    match chat_template {
+        JsonValue::String(s) => vec![s.as_str()],
+        JsonValue::Array(entries) => entries
+            .iter()
+            .flat_map(|entry| {
+                let mut out = Vec::new();
+                if let Some(obj) = entry.as_object() {
+                    if let Some(t) = obj.get("template").and_then(JsonValue::as_str) {
+                        out.push(t);
+                    } else {
+                        for v in obj.values() {
+                            if let Some(s) = v.as_str() {
+                                out.push(s);
+                            }
+                        }
+                    }
+                }
+                out
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn template_contains(chat_template: &JsonValue, needle: &str) -> bool {
+    chat_template_sources(chat_template)
+        .into_iter()
+        .any(|src| src.contains(needle))
+}
+
+/// Whether any template source invokes `tojson(... sort_keys=True ...)` (or `true`).
+fn template_uses_tojson_sort_keys(chat_template: &JsonValue) -> bool {
+    chat_template_sources(chat_template)
+        .into_iter()
+        .any(source_uses_tojson_sort_keys)
+}
+
+fn source_uses_tojson_sort_keys(src: &str) -> bool {
+    let mut rest = src;
+    while let Some(pos) = rest.find("tojson") {
+        let before_ok = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after = &rest[pos + "tojson".len()..];
+        rest = after;
+        if !before_ok {
+            continue;
+        }
+        let Some(args_start) = after.trim_start().strip_prefix('(') else {
+            continue;
+        };
+        let Some(close) = args_start.find(')') else {
+            continue;
+        };
+        let args = &args_start[..close];
+        if kwargs_has_sort_keys_true(args) {
+            return true;
+        }
+    }
+    false
+}
+
+fn kwargs_has_sort_keys_true(args: &str) -> bool {
+    let mut rest = args;
+    while let Some(pos) = rest.find("sort_keys") {
+        let before_ok = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after = &rest[pos + "sort_keys".len()..];
+        rest = after;
+        if !before_ok {
+            continue;
+        }
+        let Some(val) = after.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let val = val.trim_start();
+        for lit in ["True", "true"] {
+            if let Some(tail) = val.strip_prefix(lit) {
+                let end_ok = tail
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                if end_ok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Mirror SGLang's Pydantic `Tool.model_dump()` / `Function.model_dump()` shape so
+/// omitted `description`/`parameters` serialize as `null` (not dropped or backfilled to `""`),
+/// and null `strict`/`defer_loading` are omitted.
+fn normalize_engine_tools(tools: &mut JsonValue) {
+    let Some(arr) = tools.as_array_mut() else {
+        return;
+    };
+    for tool in arr {
+        let Some(obj) = tool.as_object_mut() else {
+            continue;
+        };
+        obj.entry("type")
+            .or_insert_with(|| JsonValue::String("function".into()));
+        let tool_defer = obj
+            .get("defer_loading")
+            .filter(|v| !v.is_null())
+            .cloned();
+        if obj.get("defer_loading").is_some_and(JsonValue::is_null) {
+            obj.remove("defer_loading");
+        }
+        if let Some(func) = obj.get_mut("function").and_then(JsonValue::as_object_mut) {
+            func.entry("description").or_insert(JsonValue::Null);
+            func.entry("parameters").or_insert(JsonValue::Null);
+            if func.get("strict").is_some_and(JsonValue::is_null) {
+                func.remove("strict");
+            }
+            if func.get("defer_loading").is_some_and(JsonValue::is_null) {
+                func.remove("defer_loading");
+            }
+            if let Some(defer) = tool_defer {
+                func.entry("defer_loading").or_insert(defer);
+            }
+        }
+    }
+}
+
+/// Flatten text-only content part arrays with `""` to match ERNIE's `render_content`
+/// macro and `encoding_ernie.py` (preventing `dynamo-renderer` from joining with `"\n"`).
+fn flatten_text_content_parts_empty(message: &mut JsonValue) {
+    let Some(parts) = message.get("content").and_then(JsonValue::as_array) else {
+        return;
+    };
+    if parts.is_empty() {
+        return;
+    }
+    let all_text = parts.iter().all(|part| {
+        part.get("type").and_then(JsonValue::as_str) == Some("text")
+            && part.get("text").is_some_and(JsonValue::is_string)
+    });
+    if all_text {
+        let joined: String = parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(JsonValue::as_str))
+            .collect();
+        message["content"] = JsonValue::String(joined);
+    }
+}
+
 fn sort_json_keys(value: &mut JsonValue) {
     match value {
         JsonValue::Object(map) => {
@@ -613,6 +801,7 @@ impl OAIChatLikeRequest for ChatRequest<'_> {
                 .retain(|tool| tool["function"]["name"] == name);
         }
         if self.sort_tool_keys {
+            normalize_engine_tools(&mut tools);
             sort_json_keys(&mut tools);
             return Some(Value::from_serialize(&tools));
         }
@@ -1279,7 +1468,8 @@ mod tests {
                         "arguments": "{\"z\": 1, \"a\": {\"d\": 2, \"b\": 3}}"
                     }
                 }]
-            }
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"}
         ]));
         req["tools"] = json!([{
             "type": "function",
@@ -1291,7 +1481,114 @@ mod tests {
         let out = enc.render(&req).unwrap();
         assert_eq!(
             out,
-            r#"[{"function": {"name": "fn1", "parameters": {"properties": {"a": {"type": "object"}, "z": {"type": "integer"}}, "type": "object"}}, "type": "function"}]|a={"b": 3, "d": 2};z=1;"#
+            r#"[{"function": {"description": null, "name": "fn1", "parameters": {"properties": {"a": {"type": "object"}, "z": {"type": "integer"}}, "type": "object"}}, "type": "function"}]|a={"b": 3, "d": 2};z=1;"#
         );
+    }
+
+    /// Regression for `cook_tokenizer_exact`: `tokenizer_class = "TokenizersBackend"`
+    /// without `config.json` (`model_type = None`) still sorts `tools` keys when the
+    /// Jinja template calls `tojson(sort_keys=True)`, matches `Tool.model_dump()` for
+    /// omitted `description` / empty `parameters: {}`, and preserves insertion order for
+    /// `tool_calls[].function.arguments` (which the Jinja template iterates via `args.items()`).
+    #[test]
+    fn template_tojson_sort_keys_sorts_tools_without_sorting_tool_call_args() {
+        let tmpl = concat!(
+            "{%- for tool in tools -%}{{ tool | tojson(sort_keys=True) }}{%- if not loop.last %}, {% endif %}{%- endfor -%}|",
+            "{%- for m in messages -%}{%- if m.tool_calls -%}",
+            "{%- for tc in m.tool_calls -%}",
+            "{%- set f = tc.function -%}",
+            "{%- set a = f.arguments | fromjson if f.arguments is string else f.arguments -%}",
+            "{%- for k, v in a.items() -%}{{ k }}={% if v is string %}{{ v }}{% else %}{{ v | tojson }}{% endif %};{%- endfor -%}",
+            "{%- endfor -%}{%- endif -%}{%- endfor -%}"
+        );
+        let cfg = json!({"tokenizer_class": "TokenizersBackend"});
+        let mut req = request(json!([
+            {"role": "system", "content": "短系统提示"},
+            {"role": "user", "content": "查北京天气"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": "{\"z_unit\": \"celsius\", \"meta\": {\"b\": 2, \"a\": 1}, \"city\": \"北京\"}"
+                    }
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "晴 25C"}
+        ]));
+        req["tools"] = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "查询实时天气",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "z_unit": {"type": "string"},
+                            "city": {"type": "string"}
+                        },
+                        "required": ["city"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {}
+                }
+            }
+        ]);
+        let expected = concat!(
+            r#"{"function": {"description": "查询实时天气", "name": "get_weather", "parameters": {"properties": {"city": {"type": "string"}, "z_unit": {"type": "string"}}, "required": ["city"], "type": "object"}}, "type": "function"}, "#,
+            r#"{"function": {"description": null, "name": "ping", "parameters": {}}, "type": "function"}"#,
+            r#"|z_unit=celsius;meta={"b": 2, "a": 1};city=北京;"#
+        );
+        for model_type in [None, Some("ernie5_5_moe")] {
+            let enc = ChatFormatter::from_tokenizer_config_with_type(
+                cfg.clone(),
+                Some(tmpl),
+                model_type,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(enc.render(&req).unwrap(), expected, "model_type={model_type:?}");
+        }
+    }
+
+    #[test]
+    fn ernie_template_flattens_text_content_parts_without_newlines() {
+        let tmpl = "{% for m in messages %}<|ernie:im_start|>{{ m.role }}\n{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endif %}<|ernie:im_end|>{% endfor %}";
+        let enc = ChatFormatter::from_tokenizer_config(
+            json!({"tokenizer_class": "TokenizersBackend"}),
+            Some(tmpl),
+        )
+        .unwrap()
+        .unwrap();
+        let req = request(json!([
+            {"role": "user", "content": [{"type": "text", "text": "第一段"}, {"type": "text", "text": "第二段"}]}
+        ]));
+        assert_eq!(
+            enc.render(&req).unwrap(),
+            "<|ernie:im_start|>user\n第一段第二段<|ernie:im_end|>"
+        );
+    }
+
+    #[test]
+    fn source_uses_tojson_sort_keys_handles_variants() {
+        assert!(source_uses_tojson_sort_keys("{{ tool | tojson(sort_keys=True) }}"));
+        assert!(source_uses_tojson_sort_keys("{{ tool | tojson(ensure_ascii=False, sort_keys = true) }}"));
+        assert!(!source_uses_tojson_sort_keys("{{ tool | tojson(sort_keys=False) }}"));
+        assert!(!source_uses_tojson_sort_keys("{{ tool | tojson }}"));
+        assert!(!source_uses_tojson_sort_keys("{{ tool | my_tojson(sort_keys=True) }}"));
+        assert!(!source_uses_tojson_sort_keys("{{ tool | tojson(my_sort_keys=True) }}"));
+        assert!(template_uses_tojson_sort_keys(&json!([
+            {"name": "default", "template": "{{ tool | tojson }}"},
+            {"name": "tool_use", "template": "{{ tool | tojson(sort_keys=True) }}"}
+        ])));
     }
 }
