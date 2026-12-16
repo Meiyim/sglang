@@ -50,6 +50,8 @@ pub struct ChatFormatter {
     minimax_m31: bool,
     /// Worker defaults, merged before model-specific effort conversion.
     worker_defaults: ChatTemplateKwargs,
+    /// ErnieChatTokenizer (`encoding_ernie.py`) defaults to `sort_keys=True` for tools and tool-call args.
+    sort_tool_keys: bool,
 }
 
 impl ChatFormatter {
@@ -132,6 +134,8 @@ impl ChatFormatter {
         chat_template_jinja: Option<&str>,
         model_type: Option<&str>,
     ) -> Result<Option<Self>> {
+        let sort_tool_keys = cfg["tokenizer_class"].as_str() == Some("ErnieChatTokenizer")
+            || model_type.is_some_and(|t| t.starts_with("ernie5_5"));
         let config = cfg
             .as_object_mut()
             .context("tokenizer_config.json must be an object")?;
@@ -209,6 +213,7 @@ impl ChatFormatter {
             processor,
             minimax_m31,
             worker_defaults: ChatTemplateKwargs::new(),
+            sort_tool_keys,
         }))
     }
 
@@ -225,6 +230,7 @@ impl ChatFormatter {
             processor: Some(ProcessorFormatter::KimiK3),
             minimax_m31: false,
             worker_defaults: ChatTemplateKwargs::new(),
+            sort_tool_keys: false,
         })
     }
 
@@ -271,6 +277,7 @@ impl ChatFormatter {
             },
             minimax_m31: false,
             worker_defaults: ChatTemplateKwargs::new(),
+            sort_tool_keys: false,
         })
     }
 
@@ -420,12 +427,18 @@ impl ChatFormatter {
                 }
             }
         }
+        if self.sort_tool_keys {
+            for msg in &mut messages {
+                sort_message_tool_call_args(msg);
+            }
+        }
         let prompt = self
             .formatter
             .render_prompt(&ChatRequest {
                 request,
                 messages,
                 kwargs,
+                sort_tool_keys: self.sort_tool_keys,
             })
             .context("render chat template")?;
         Ok((prompt, prefix))
@@ -521,11 +534,57 @@ fn added_token_content(token: &JsonValue) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn sort_json_keys(value: &mut JsonValue) {
+    match value {
+        JsonValue::Object(map) => {
+            let mut entries: Vec<(String, JsonValue)> =
+                std::mem::take(map).into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for (k, mut v) in entries {
+                sort_json_keys(&mut v);
+                map.insert(k, v);
+            }
+        }
+        JsonValue::Array(arr) => {
+            for v in arr {
+                sort_json_keys(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sort_message_tool_call_args(message: &mut JsonValue) {
+    let Some(tool_calls) = message
+        .get_mut("tool_calls")
+        .and_then(JsonValue::as_array_mut)
+    else {
+        return;
+    };
+    for tc in tool_calls {
+        let slot = if tc.get("function").and_then(|f| f.get("arguments")).is_some() {
+            tc.get_mut("function").and_then(|f| f.get_mut("arguments"))
+        } else {
+            tc.get_mut("arguments")
+        };
+        let Some(slot) = slot else { continue };
+        if let Some(raw) = slot.as_str() {
+            if let Ok(mut parsed) = serde_json::from_str::<JsonValue>(raw) {
+                sort_json_keys(&mut parsed);
+                *slot = parsed;
+            }
+        } else {
+            sort_json_keys(slot);
+        }
+    }
+}
+
 struct ChatRequest<'a> {
     request: &'a JsonValue,
     /// Normalized copy of `request["messages"]`.
     messages: Vec<JsonValue>,
     kwargs: ChatTemplateKwargs,
+    sort_tool_keys: bool,
 }
 
 impl OAIChatLikeRequest for ChatRequest<'_> {
@@ -552,6 +611,10 @@ impl OAIChatLikeRequest for ChatRequest<'_> {
             tools
                 .as_array_mut()?
                 .retain(|tool| tool["function"]["name"] == name);
+        }
+        if self.sort_tool_keys {
+            sort_json_keys(&mut tools);
+            return Some(Value::from_serialize(&tools));
         }
         may_be_fix_tool_schema(tools)
     }
@@ -1191,6 +1254,44 @@ mod tests {
         assert_eq!(
             out,
             "<｜begin▁of▁sentence｜><｜User｜>hi\n\nb<｜Assistant｜></think>"
+        );
+    }
+
+    #[test]
+    fn ernie_chat_tokenizer_sorts_tool_and_argument_keys() {
+        let tmpl = "{{ tools | tojson }}|{% for m in messages %}{% if m.tool_calls %}{% for tc in m.tool_calls %}{% set a = tc.function.arguments %}{% for k, v in a.items() %}{{ k }}={% if v is string %}{{ v }}{% else %}{{ v | tojson }}{% endif %};{% endfor %}{% endfor %}{% endif %}{% endfor %}";
+        let enc = ChatFormatter::from_tokenizer_config(
+            json!({"tokenizer_class": "ErnieChatTokenizer", "chat_template": tmpl}),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let mut req = request(json!([
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "fn1",
+                        "arguments": "{\"z\": 1, \"a\": {\"d\": 2, \"b\": 3}}"
+                    }
+                }]
+            }
+        ]));
+        req["tools"] = json!([{
+            "type": "function",
+            "function": {
+                "name": "fn1",
+                "parameters": {"type": "object", "properties": {"z": {"type": "integer"}, "a": {"type": "object"}}}
+            }
+        }]);
+        let out = enc.render(&req).unwrap();
+        assert_eq!(
+            out,
+            r#"[{"function": {"name": "fn1", "parameters": {"properties": {"a": {"type": "object"}, "z": {"type": "integer"}}, "type": "object"}}, "type": "function"}]|a={"b": 3, "d": 2};z=1;"#
         );
     }
 }
