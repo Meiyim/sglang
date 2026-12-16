@@ -14,7 +14,7 @@ pub const K8S_DEFAULT_GRACE_SECS: u64 = 30;
 /// This is the hard typo gate (an extra digit, seconds confused with milliseconds);
 /// whether a legal drain fits a particular grace period is [`shutdown_drain_advisory`]'s
 /// job, because the operator can raise the budget.
-pub const MAX_SHUTDOWN_DRAIN_SECS: u64 = 1800;
+pub const MAX_SHUTDOWN_DRAIN_SECS: u64 = 3600;
 
 /// A shutdown pause that exhausts the declared or assumed pod grace period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
